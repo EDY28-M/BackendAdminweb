@@ -1,6 +1,22 @@
-import { Controller, Get, Patch, Param, Body, Post, Delete, UseGuards, Request } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  Patch,
+  Param,
+  Body,
+  Post,
+  Delete,
+  UseGuards,
+  Request,
+  ForbiddenException,
+} from '@nestjs/common';
 import { MerchantService } from './merchant.service';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
+import { UpdateOrderStatusDto } from '../orders/dto/update-order-status.dto';
+
+interface RequestWithMerchantUser {
+  user: { id: string; merchant_id?: string };
+}
 
 @UseGuards(JwtAuthGuard)
 @Controller('merchant')
@@ -29,7 +45,10 @@ export class MerchantController {
   }
 
   @Get('catalog/categories/list/:storeId')
-  getCatalogCategoriesAll(@Request() req: any, @Param('storeId') storeId: string) {
+  getCatalogCategoriesAll(
+    @Request() req: any,
+    @Param('storeId') storeId: string,
+  ) {
     const merchantId = req.user?.merchant_id;
     if (!merchantId) return [];
     return this.merchantService.getCatalogCategoriesAll(merchantId, storeId);
@@ -50,7 +69,11 @@ export class MerchantController {
   }
 
   @Patch('catalog/categories/:id')
-  updateCatalogCategory(@Request() req: any, @Param('id') id: string, @Body() data: any) {
+  updateCatalogCategory(
+    @Request() req: any,
+    @Param('id') id: string,
+    @Body() data: any,
+  ) {
     const merchantId = req.user?.merchant_id;
     if (!merchantId) throw new Error('No merchant');
     return this.merchantService.updateCatalogCategory(merchantId, id, data);
@@ -71,7 +94,11 @@ export class MerchantController {
   }
 
   @Patch('catalog/:id')
-  updateCatalogItem(@Request() req: any, @Param('id') id: string, @Body() data: any) {
+  updateCatalogItem(
+    @Request() req: any,
+    @Param('id') id: string,
+    @Body() data: any,
+  ) {
     const merchantId = req.user?.merchant_id;
     if (!merchantId) throw new Error('No merchant');
     return this.merchantService.updateCatalogItem(merchantId, id, data);
@@ -85,9 +112,20 @@ export class MerchantController {
   }
 
   @Patch('orders/:id/status')
-  updateOrderStatus(@Request() req: any, @Param('id') id: string, @Body() body: { status: string }) {
+  updateOrderStatus(
+    @Request() req: RequestWithMerchantUser,
+    @Param('id') id: string,
+    @Body() dto: UpdateOrderStatusDto,
+  ) {
     const merchantId = req.user?.merchant_id;
-    if (!merchantId) throw new Error('No merchant');
-    return this.merchantService.updateOrderStatus(merchantId, id, body.status);
+    if (!merchantId)
+      throw new ForbiddenException('No merchant associated with this account');
+    return this.merchantService.updateOrderStatus(
+      merchantId,
+      id,
+      dto.status,
+      req.user.id,
+      dto.notes,
+    );
   }
 }

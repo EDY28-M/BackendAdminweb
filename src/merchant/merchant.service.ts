@@ -1,9 +1,18 @@
-import { Injectable, ForbiddenException, NotFoundException } from '@nestjs/common';
+import {
+  Injectable,
+  ForbiddenException,
+  NotFoundException,
+} from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { OrderStatusService } from '../orders/order-status.service';
+import { order_status_type } from '@prisma/client';
 
 @Injectable()
 export class MerchantService {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    private orderStatusService: OrderStatusService,
+  ) {}
 
   private async syncBranchCatalogItems(
     storeId: string,
@@ -49,31 +58,24 @@ export class MerchantService {
     }
   }
 
-  async updateOrderStatus(merchantId: string, orderId: string, newStatus: string) {
+  async updateOrderStatus(
+    merchantId: string,
+    orderId: string,
+    newStatus: order_status_type,
+    actorUserId: string,
+    notes?: string,
+  ) {
     const order = await this.prisma.orders.findFirst({
       where: { id: orderId, stores: { merchant_id: merchantId } },
     });
     if (!order) throw new NotFoundException('Pedido no encontrado');
-    const oldStatus = order.status;
-    await this.prisma.$transaction([
-      this.prisma.orders.update({
-        where: { id: orderId },
-        data: {
-          status: newStatus as any,
-          ...(newStatus === 'preparing' && { preparing_at: new Date() }),
-          ...(newStatus === 'ready_for_pickup' && { ready_for_pickup_at: new Date() }),
-        },
-      }),
-      this.prisma.order_status_history.create({
-        data: {
-          order_id: orderId,
-          old_status: oldStatus,
-          new_status: newStatus as any,
-          source: 'store',
-        },
-      }),
-    ]);
-    return this.prisma.orders.findUnique({ where: { id: orderId } });
+
+    return this.orderStatusService.transition(
+      orderId,
+      newStatus,
+      { userId: actorUserId, source: 'store' },
+      { notes },
+    );
   }
 
   async getStoresByMerchant(merchantId: string) {
@@ -117,13 +119,22 @@ export class MerchantService {
     });
   }
 
-  async updateCatalogCategory(merchantId: string, categoryId: string, data: any) {
+  async updateCatalogCategory(
+    merchantId: string,
+    categoryId: string,
+    data: any,
+  ) {
     const cat = await this.prisma.catalog_categories.findFirst({
       where: { id: categoryId, stores: { merchant_id: merchantId } },
     });
     if (!cat) throw new NotFoundException('Categoría no encontrada');
     const slug = data.name
-      ? (data.name as string).toLowerCase().replace(/[^\w\s-]/g, '').replace(/[\s_]+/g, '-').replace(/^-+|-+$/g, '').substring(0, 140)
+      ? (data.name as string)
+          .toLowerCase()
+          .replace(/[^\w\s-]/g, '')
+          .replace(/[\s_]+/g, '-')
+          .replace(/^-+|-+$/g, '')
+          .substring(0, 140)
       : undefined;
     return this.prisma.catalog_categories.update({
       where: { id: categoryId },
@@ -164,7 +175,10 @@ export class MerchantService {
         image_url: data.image_url || null,
         is_active: true,
         is_on_offer: Boolean(data.is_on_offer),
-        offer_price_amount: data.offer_price_amount != null ? Number(data.offer_price_amount) : null,
+        offer_price_amount:
+          data.offer_price_amount != null
+            ? Number(data.offer_price_amount)
+            : null,
       },
     });
     await this.syncBranchCatalogItems(
@@ -184,14 +198,23 @@ export class MerchantService {
     const updateData: any = {};
     if (data.name !== undefined) updateData.name = data.name;
     if (data.slug !== undefined) updateData.slug = data.slug;
-    if (data.description !== undefined) updateData.description = data.description;
-    if (data.category_id !== undefined) updateData.category_id = data.category_id || null;
+    if (data.description !== undefined)
+      updateData.description = data.description;
+    if (data.category_id !== undefined)
+      updateData.category_id = data.category_id || null;
     if (data.item_type !== undefined) updateData.item_type = data.item_type;
-    if (data.base_price_amount !== undefined) updateData.base_price_amount = Number(data.base_price_amount);
-    if (data.image_url !== undefined) updateData.image_url = data.image_url || null;
+    if (data.base_price_amount !== undefined)
+      updateData.base_price_amount = Number(data.base_price_amount);
+    if (data.image_url !== undefined)
+      updateData.image_url = data.image_url || null;
     if (data.is_active !== undefined) updateData.is_active = data.is_active;
-    if (data.is_on_offer !== undefined) updateData.is_on_offer = data.is_on_offer;
-    if (data.offer_price_amount !== undefined) updateData.offer_price_amount = data.offer_price_amount != null ? Number(data.offer_price_amount) : null;
+    if (data.is_on_offer !== undefined)
+      updateData.is_on_offer = data.is_on_offer;
+    if (data.offer_price_amount !== undefined)
+      updateData.offer_price_amount =
+        data.offer_price_amount != null
+          ? Number(data.offer_price_amount)
+          : null;
     const updated = await this.prisma.catalog_items.update({
       where: { id: itemId },
       data: updateData,
@@ -237,16 +260,25 @@ export class MerchantService {
       where: { merchant_id: merchantId },
       select: { id: true },
     });
-    const storeIds = stores.map(s => s.id);
+    const storeIds = stores.map((s) => s.id);
 
     return this.prisma.orders.findMany({
       where: { store_id: { in: storeIds } },
       include: {
-        users_orders_customer_user_idTousers: { select: { first_name: true, last_name: true, email: true, phone_e164: true } },
+        users_orders_customer_user_idTousers: {
+          select: {
+            first_name: true,
+            last_name: true,
+            email: true,
+            phone_e164: true,
+          },
+        },
         order_items: { include: { catalog_items: true } },
         store_branches: true,
         stores: { select: { name: true } },
-        users_orders_rider_user_idTousers: { select: { first_name: true, last_name: true } },
+        users_orders_rider_user_idTousers: {
+          select: { first_name: true, last_name: true },
+        },
       },
       orderBy: { created_at: 'desc' },
     });
