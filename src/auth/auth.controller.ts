@@ -1,4 +1,13 @@
-import { Controller, Post, Body, HttpCode, HttpStatus, Get, UseGuards, Request } from '@nestjs/common';
+import {
+  Controller,
+  Post,
+  Body,
+  HttpCode,
+  HttpStatus,
+  Get,
+  UseGuards,
+  Request,
+} from '@nestjs/common';
 import { AuthService } from './auth.service';
 import { LoginDto } from './dto/login.dto';
 import { JwtAuthGuard } from './jwt-auth.guard';
@@ -19,6 +28,12 @@ export class AuthController {
   @Post('merchant/login')
   async loginMerchant(@Body() loginDto: LoginDto) {
     return this.authService.loginMerchant(loginDto);
+  }
+
+  @HttpCode(HttpStatus.OK)
+  @Post('rider/login')
+  async loginRider(@Body() loginDto: LoginDto) {
+    return this.authService.loginRider(loginDto);
   }
 
   // Example of a protected admin route
