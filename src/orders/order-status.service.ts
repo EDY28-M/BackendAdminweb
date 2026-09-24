@@ -3,11 +3,17 @@ import {
   ConflictException,
   ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../prisma/prisma.service';
 import { Prisma, order_status_type } from '@prisma/client';
 import type { orders } from '@prisma/client';
+import {
+  EventsGateway,
+  OrderStatusChangedPayload,
+} from '../events/events.gateway';
 import {
   ORDER_STATUS_TRANSITIONS,
   STATUS_TIMESTAMP_FIELD,
@@ -47,7 +53,13 @@ export interface OrderStatusTransitionOptions {
 
 @Injectable()
 export class OrderStatusService {
-  constructor(private prisma: PrismaService) {}
+  private readonly logger = new Logger(OrderStatusService.name);
+
+  constructor(
+    private prisma: PrismaService,
+    private eventsGateway: EventsGateway,
+    private configService: ConfigService,
+  ) {}
 
   async transition(
     orderId: string,
@@ -217,13 +229,97 @@ export class OrderStatusService {
       throw err;
     }
 
-    this.notify(updatedOrder);
+    // Fire-and-forget: a slow or down peer backend must not add latency to the HTTP response.
+    // notify() never rejects — every failure is caught and logged inside it.
+    void this.notify(updatedOrder, fromStatus, actor, opts?.notes);
 
     return updatedOrder;
   }
 
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  private notify(updatedOrder: orders): void {
-    // TODO Phase 4: emit via EventsGateway + internal relay
+  private async notify(
+    updatedOrder: orders,
+    fromStatus: order_status_type,
+    actor: OrderStatusActor,
+    notes?: string,
+  ): Promise<void> {
+    try {
+      // `orders` carries store_id but not merchant_id directly — resolve it via the stores
+      // relation, same lookup shape MerchantService/RidersPortalController use elsewhere.
+      let merchantId: string | null = null;
+      const store = await this.prisma.stores.findUnique({
+        where: { id: updatedOrder.store_id },
+        select: { merchant_id: true },
+      });
+      merchantId = store?.merchant_id ?? null;
+
+      const payload: OrderStatusChangedPayload = {
+        order_id: updatedOrder.id,
+        order_code: updatedOrder.order_code,
+        status: updatedOrder.status,
+        previous_status: fromStatus,
+        source: actor.source,
+        store_id: updatedOrder.store_id,
+        merchant_id: merchantId,
+        customer_user_id: updatedOrder.customer_user_id,
+        rider_user_id: updatedOrder.rider_user_id,
+        changed_at: new Date().toISOString(),
+        notes: notes ?? null,
+      };
+
+      this.eventsGateway.emitOrderStatusChanged(payload);
+
+      await this.relayToAppBackend(payload);
+    } catch (err) {
+      // A notification/relay failure must never fail the HTTP response for the status
+      // transition itself — log and swallow.
+      this.logger.error(
+        `Failed to notify order status change for order ${updatedOrder.id}: ${
+          (err as Error).message
+        }`,
+      );
+    }
+  }
+
+  private async relayToAppBackend(
+    payload: OrderStatusChangedPayload,
+  ): Promise<void> {
+    const baseUrl = this.configService.get<string>('APP_BACKEND_INTERNAL_URL');
+    const internalSecret = this.configService.get<string>(
+      'INTERNAL_EVENTS_SECRET',
+    );
+
+    if (!baseUrl || !internalSecret) {
+      this.logger.warn(
+        'APP_BACKEND_INTERNAL_URL or INTERNAL_EVENTS_SECRET is not configured — skipping relay to app_backend',
+      );
+      return;
+    }
+
+    try {
+      const res = await fetch(
+        `${baseUrl}/api/internal/events/order-status-changed`,
+        {
+          method: 'POST',
+          headers: {
+            'x-internal-secret': internalSecret,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(2000),
+        },
+      );
+      // fetch only rejects on network errors — a 401/500 from the peer resolves normally.
+      if (!res.ok) {
+        this.logger.error(
+          `Relay to app_backend rejected with HTTP ${res.status}`,
+        );
+      }
+    } catch (err) {
+      this.logger.error(
+        `Failed to relay order status change to app_backend: ${
+          (err as Error).message
+        }`,
+      );
+    }
   }
 }

@@ -11,6 +11,8 @@ import { CatalogModule } from './catalog/catalog.module';
 import { RidersModule } from './riders/riders.module';
 import { MerchantModule } from './merchant/merchant.module';
 import { UploadModule } from './upload/upload.module';
+import { EventsModule } from './events/events.module';
+import { InternalEventsModule } from './internal-events/internal-events.module';
 
 @Module({
   imports: [
@@ -24,6 +26,8 @@ import { UploadModule } from './upload/upload.module';
     RidersModule,
     MerchantModule,
     UploadModule,
+    EventsModule,
+    InternalEventsModule,
   ],
   controllers: [AppController],
   providers: [AppService],

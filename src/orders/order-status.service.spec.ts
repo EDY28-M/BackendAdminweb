@@ -7,6 +7,8 @@ import {
 } from './order-status.constants';
 import { OrderStatusService } from './order-status.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { EventsGateway } from '../events/events.gateway';
+import { ConfigService } from '@nestjs/config';
 
 describe('isTransitionAllowed', () => {
   const TERMINAL_STATUSES = [
@@ -221,14 +223,25 @@ describe('OrderStatusService.transition — rider_assigned requires a riderUserI
     return {
       orders: { findUnique: jest.fn() },
       rider_profiles: { findUnique: jest.fn() },
+      stores: { findUnique: jest.fn() },
       $transaction: jest.fn(),
     };
+  }
+
+  function buildEventsGatewayStub() {
+    return { emitOrderStatusChanged: jest.fn() };
+  }
+
+  function buildConfigServiceStub() {
+    return { get: jest.fn().mockReturnValue(undefined) };
   }
 
   it('rejects with BadRequestException before touching the database when riderUserId is missing', async () => {
     const prismaStub = buildPrismaStub();
     const service = new OrderStatusService(
       prismaStub as unknown as PrismaService,
+      buildEventsGatewayStub() as unknown as EventsGateway,
+      buildConfigServiceStub() as unknown as ConfigService,
     );
 
     await expect(
@@ -245,6 +258,8 @@ describe('OrderStatusService.transition — rider_assigned requires a riderUserI
     const prismaStub = buildPrismaStub();
     const service = new OrderStatusService(
       prismaStub as unknown as PrismaService,
+      buildEventsGatewayStub() as unknown as EventsGateway,
+      buildConfigServiceStub() as unknown as ConfigService,
     );
 
     await expect(
