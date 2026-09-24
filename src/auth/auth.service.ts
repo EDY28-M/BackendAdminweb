@@ -136,13 +136,15 @@ export class AuthService {
       );
     }
 
-    if (
-      riderProfile.status === 'suspended' ||
-      riderProfile.status === 'rejected'
-    ) {
-      throw new UnauthorizedException(
-        'Tu cuenta de repartidor está suspendida',
-      );
+    // Whitelist, not a blacklist of suspended/rejected: a rider still in
+    // pending_review hasn't been approved yet and must not be able to log
+    // in and take orders just because they signed up.
+    if (riderProfile.status !== 'active' && riderProfile.status !== 'paused') {
+      const message =
+        riderProfile.status === 'pending_review'
+          ? 'Tu cuenta de repartidor está pendiente de aprobación'
+          : 'Tu cuenta de repartidor está suspendida';
+      throw new UnauthorizedException(message);
     }
 
     const isMatch = await bcrypt.compare(

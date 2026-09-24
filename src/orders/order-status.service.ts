@@ -120,11 +120,12 @@ export class OrderStatusService {
           `No rider profile found for user ${opts.riderUserId}`,
         );
       }
-      // Only active/paused riders can receive an assignment — matches the decision already
-      // made for rider login in Phase 3 (suspended/rejected riders cannot operate).
+      // Whitelist, matching the same rule as rider login: pending_review
+      // (not yet approved), suspended and rejected riders can't receive
+      // an assignment, only active/paused.
       if (
-        riderProfile.status === 'suspended' ||
-        riderProfile.status === 'rejected'
+        riderProfile.status !== 'active' &&
+        riderProfile.status !== 'paused'
       ) {
         throw new BadRequestException('El repartidor no está disponible');
       }
