@@ -65,6 +65,8 @@ export class RidersPortalController {
             order_status_type.rider_assigned,
             order_status_type.picked_up,
             order_status_type.on_the_way,
+            // Still the rider's responsibility: they must retry or return it to the store.
+            order_status_type.failed_delivery,
           ],
         },
       },
