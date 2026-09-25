@@ -1,4 +1,13 @@
-import { Controller, Get, Param, Patch, Body, Post, UseGuards } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  Param,
+  Patch,
+  Delete,
+  Body,
+  Post,
+  UseGuards,
+} from '@nestjs/common';
 import { StoresService } from './stores.service';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { Prisma } from '@prisma/client';
@@ -46,6 +55,19 @@ export class StoresController {
   @Post('categories')
   createCategory(@Body() data: Prisma.business_categoriesCreateInput) {
     return this.storesService.createCategory(data);
+  }
+
+  @Patch('categories/:id')
+  updateCategory(
+    @Param('id') id: string,
+    @Body() data: Prisma.business_categoriesUpdateInput,
+  ) {
+    return this.storesService.updateCategory(id, data);
+  }
+
+  @Delete('categories/:id')
+  deleteCategory(@Param('id') id: string) {
+    return this.storesService.deleteCategory(id);
   }
 
   @Post('merchants')

@@ -103,8 +103,41 @@ export class StoresService {
       data: {
         name: data.name,
         code: code,
-        is_active: true
-      }
+        bg_color: data.bg_color ?? null,
+        is_active: true,
+      },
+    });
+  }
+
+  async updateCategory(
+    id: string,
+    data: Prisma.business_categoriesUpdateInput,
+  ) {
+    const category = await this.prisma.business_categories.findUnique({
+      where: { id },
+    });
+    if (!category) throw new NotFoundException('Categoría no encontrada');
+
+    return this.prisma.business_categories.update({
+      where: { id },
+      data: {
+        name: data.name,
+        bg_color: data.bg_color,
+      },
+    });
+  }
+
+  async deleteCategory(id: string) {
+    const category = await this.prisma.business_categories.findUnique({
+      where: { id },
+    });
+    if (!category) throw new NotFoundException('Categoría no encontrada');
+
+    // Soft delete: stores already reference this category (business_categories.stores),
+    // so a hard delete would either cascade-break them or fail on the FK.
+    return this.prisma.business_categories.update({
+      where: { id },
+      data: { is_active: false },
     });
   }
 
