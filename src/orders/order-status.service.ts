@@ -3,17 +3,11 @@ import {
   ConflictException,
   ForbiddenException,
   Injectable,
-  Logger,
   NotFoundException,
 } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../prisma/prisma.service';
 import { Prisma, order_status_type } from '@prisma/client';
 import type { orders } from '@prisma/client';
-import {
-  EventsGateway,
-  OrderStatusChangedPayload,
-} from '../events/events.gateway';
 import {
   ORDER_STATUS_TRANSITIONS,
   STATUS_TIMESTAMP_FIELD,
@@ -39,6 +33,8 @@ const DELIVERY_TIMESTAMP_FIELD: Partial<
   [order_status_type.picked_up]: 'picked_up_at',
   [order_status_type.delivered]: 'delivered_at',
   [order_status_type.failed_delivery]: 'failed_at',
+  [order_status_type.cancelled]: 'failed_at',
+  [order_status_type.rejected_by_store]: 'failed_at',
 };
 
 export interface OrderStatusActor {
@@ -53,13 +49,7 @@ export interface OrderStatusTransitionOptions {
 
 @Injectable()
 export class OrderStatusService {
-  private readonly logger = new Logger(OrderStatusService.name);
-
-  constructor(
-    private prisma: PrismaService,
-    private eventsGateway: EventsGateway,
-    private configService: ConfigService,
-  ) {}
+  constructor(private prisma: PrismaService) {}
 
   async transition(
     orderId: string,
@@ -120,13 +110,8 @@ export class OrderStatusService {
           `No rider profile found for user ${opts.riderUserId}`,
         );
       }
-      // Whitelist, matching the same rule as rider login: pending_review
-      // (not yet approved), suspended and rejected riders can't receive
-      // an assignment, only active/paused.
-      if (
-        riderProfile.status !== 'active' &&
-        riderProfile.status !== 'paused'
-      ) {
+      // Only active riders may receive assignments, matching rider login, JwtStrategy, and EventsGateway.
+      if (riderProfile.status !== 'active') {
         throw new BadRequestException('El repartidor no está disponible');
       }
       riderProfileId = riderProfile.id;
@@ -135,13 +120,18 @@ export class OrderStatusService {
     const isUnassign =
       toStatus === order_status_type.ready_for_pickup &&
       fromStatus === order_status_type.rider_assigned;
+    const isTerminalCancel =
+      toStatus === order_status_type.cancelled ||
+      toStatus === order_status_type.rejected_by_store;
 
     let updatedOrder: orders;
     try {
       updatedOrder = await this.prisma.$transaction(async (tx) => {
+        const now = new Date();
         const orderUpdateData: Record<string, unknown> = {
           status: toStatus,
           fulfillment_status: STATUS_TO_FULFILLMENT[toStatus],
+          updated_at: now,
         };
 
         // Don't re-stamp ready_for_pickup_at on the rider_assigned -> ready_for_pickup
@@ -151,7 +141,7 @@ export class OrderStatusService {
           ? undefined
           : STATUS_TIMESTAMP_FIELD[toStatus];
         if (timestampField) {
-          orderUpdateData[timestampField] = new Date();
+          orderUpdateData[timestampField] = now;
         }
 
         if (
@@ -185,24 +175,51 @@ export class OrderStatusService {
         if (deliveryStatus !== null && current.deliveries) {
           const deliveryUpdateData: Record<string, unknown> = {
             status: deliveryStatus,
+            updated_at: now,
           };
 
           if (riderProfileId) {
             deliveryUpdateData.rider_profile_id = riderProfileId;
           }
-          if (isUnassign) {
+          if (isUnassign || isTerminalCancel) {
             deliveryUpdateData.rider_profile_id = null;
+          }
+          if (isTerminalCancel && opts?.notes) {
+            deliveryUpdateData.failure_reason = opts.notes;
           }
 
           const deliveryTimestampField = DELIVERY_TIMESTAMP_FIELD[toStatus];
           if (deliveryTimestampField) {
-            deliveryUpdateData[deliveryTimestampField] = new Date();
+            deliveryUpdateData[deliveryTimestampField] = now;
           }
 
           updated.deliveries = await tx.deliveries.update({
             where: { order_id: orderId },
             data: deliveryUpdateData as Prisma.deliveriesUpdateInput,
           });
+        }
+
+        if (toStatus === order_status_type.delivered) {
+          const deliveredRiderProfileId =
+            updated.deliveries?.rider_profile_id ??
+            current.deliveries?.rider_profile_id;
+          if (deliveredRiderProfileId) {
+            await tx.rider_profiles.update({
+              where: { id: deliveredRiderProfileId },
+              data: {
+                total_deliveries: { increment: 1 },
+                updated_at: now,
+              },
+            });
+          } else if (updated.rider_user_id) {
+            await tx.rider_profiles.updateMany({
+              where: { user_id: updated.rider_user_id },
+              data: {
+                total_deliveries: { increment: 1 },
+                updated_at: now,
+              },
+            });
+          }
         }
 
         await tx.order_status_history.create({
@@ -230,97 +247,7 @@ export class OrderStatusService {
       throw err;
     }
 
-    // Fire-and-forget: a slow or down peer backend must not add latency to the HTTP response.
-    // notify() never rejects — every failure is caught and logged inside it.
-    void this.notify(updatedOrder, fromStatus, actor, opts?.notes);
-
+    // The shared database enqueues the status history event transactionally.
     return updatedOrder;
-  }
-
-  private async notify(
-    updatedOrder: orders,
-    fromStatus: order_status_type,
-    actor: OrderStatusActor,
-    notes?: string,
-  ): Promise<void> {
-    try {
-      // `orders` carries store_id but not merchant_id directly — resolve it via the stores
-      // relation, same lookup shape MerchantService/RidersPortalController use elsewhere.
-      let merchantId: string | null = null;
-      const store = await this.prisma.stores.findUnique({
-        where: { id: updatedOrder.store_id },
-        select: { merchant_id: true },
-      });
-      merchantId = store?.merchant_id ?? null;
-
-      const payload: OrderStatusChangedPayload = {
-        order_id: updatedOrder.id,
-        order_code: updatedOrder.order_code,
-        status: updatedOrder.status,
-        previous_status: fromStatus,
-        source: actor.source,
-        store_id: updatedOrder.store_id,
-        merchant_id: merchantId,
-        customer_user_id: updatedOrder.customer_user_id,
-        rider_user_id: updatedOrder.rider_user_id,
-        changed_at: new Date().toISOString(),
-        notes: notes ?? null,
-      };
-
-      this.eventsGateway.emitOrderStatusChanged(payload);
-
-      await this.relayToAppBackend(payload);
-    } catch (err) {
-      // A notification/relay failure must never fail the HTTP response for the status
-      // transition itself — log and swallow.
-      this.logger.error(
-        `Failed to notify order status change for order ${updatedOrder.id}: ${
-          (err as Error).message
-        }`,
-      );
-    }
-  }
-
-  private async relayToAppBackend(
-    payload: OrderStatusChangedPayload,
-  ): Promise<void> {
-    const baseUrl = this.configService.get<string>('APP_BACKEND_INTERNAL_URL');
-    const internalSecret = this.configService.get<string>(
-      'INTERNAL_EVENTS_SECRET',
-    );
-
-    if (!baseUrl || !internalSecret) {
-      this.logger.warn(
-        'APP_BACKEND_INTERNAL_URL or INTERNAL_EVENTS_SECRET is not configured — skipping relay to app_backend',
-      );
-      return;
-    }
-
-    try {
-      const res = await fetch(
-        `${baseUrl}/api/internal/events/order-status-changed`,
-        {
-          method: 'POST',
-          headers: {
-            'x-internal-secret': internalSecret,
-            'content-type': 'application/json',
-          },
-          body: JSON.stringify(payload),
-          signal: AbortSignal.timeout(2000),
-        },
-      );
-      // fetch only rejects on network errors — a 401/500 from the peer resolves normally.
-      if (!res.ok) {
-        this.logger.error(
-          `Relay to app_backend rejected with HTTP ${res.status}`,
-        );
-      }
-    } catch (err) {
-      this.logger.error(
-        `Failed to relay order status change to app_backend: ${
-          (err as Error).message
-        }`,
-      );
-    }
   }
 }

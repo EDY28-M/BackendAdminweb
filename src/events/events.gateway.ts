@@ -7,10 +7,11 @@ import {
 import { Server, Socket } from 'socket.io';
 import { Logger } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
-import { role_scope_type } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { corsOriginValidator } from '../common/cors';
 
 export interface OrderStatusChangedPayload {
+  event_id?: string;
   order_id: string;
   order_code: string;
   status: string;
@@ -40,7 +41,8 @@ interface VerifiedJwtPayload {
 
 @WebSocketGateway({
   cors: {
-    origin: '*',
+    origin: corsOriginValidator,
+    credentials: true,
   },
 })
 export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect {
@@ -55,47 +57,45 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect {
   ) {}
 
   async handleConnection(client: Socket) {
-    const token = client.handshake.auth?.token as string | undefined;
-
-    if (!token) {
-      this.logger.warn(
-        `Socket ${client.id} sin token de autenticación, desconectando`,
-      );
-      client.disconnect(true);
-      return;
-    }
-
-    let identity: ConnectedIdentity;
     try {
-      identity = await this.authenticate(token);
+      const token = client.handshake.auth?.token as string | undefined;
+
+      if (!token) {
+        this.logger.warn(
+          `Socket ${client.id} missing auth token, disconnecting`,
+        );
+        client.disconnect(true);
+        return;
+      }
+
+      const identity = await this.authenticate(token);
+
+      await client.join(`user_${identity.userId}`);
+      if (identity.isAdmin) {
+        await client.join('admin_room');
+      }
+      if (identity.merchantId) {
+        await client.join(`merchant_${identity.merchantId}`);
+      }
+      if (identity.riderProfileId) {
+        await client.join('riders_pool_room');
+      }
+
+      this.logger.log(
+        `[BackendAdmin] Socket connected: ${client.id} (user ${identity.userId})`,
+      );
     } catch (err) {
       this.logger.warn(
-        `Socket ${client.id} con token inválido, desconectando: ${
+        `Socket ${client.id} connection failed, disconnecting: ${
           (err as Error).message
         }`,
       );
       client.disconnect(true);
-      return;
     }
-
-    await client.join(`user_${identity.userId}`);
-    if (identity.isAdmin) {
-      await client.join('admin_room');
-    }
-    if (identity.merchantId) {
-      await client.join(`merchant_${identity.merchantId}`);
-    }
-    if (identity.riderProfileId) {
-      await client.join('riders_pool_room');
-    }
-
-    this.logger.log(
-      `[BackendAdmin] Socket conectado: ${client.id} (user ${identity.userId})`,
-    );
   }
 
   handleDisconnect(client: Socket) {
-    this.logger.log(`[BackendAdmin] Socket desconectado: ${client.id}`);
+    this.logger.log(`[BackendAdmin] Socket disconnected: ${client.id}`);
   }
 
   // Re-derives identity the same way JwtStrategy.validate() does in this repo: the token is
@@ -119,8 +119,32 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect {
     }
 
     const isAdmin = user.user_roles.some(
-      (userRole) => userRole.scope_type === role_scope_type.platform,
+      (userRole) => userRole.roles?.code === 'admin',
     );
+
+    if (payload.merchant_id) {
+      const merchant = await this.prisma.merchant_profiles.findUnique({
+        where: { id: payload.merchant_id },
+        select: { status: true, owner_user_id: true },
+      });
+      if (
+        !merchant ||
+        merchant.owner_user_id !== user.id ||
+        merchant.status !== 'active'
+      ) {
+        throw new Error('Merchant profile is not active');
+      }
+    }
+
+    if (payload.rider_profile_id) {
+      const rider = await this.prisma.rider_profiles.findUnique({
+        where: { id: payload.rider_profile_id },
+        select: { status: true, user_id: true },
+      });
+      if (!rider || rider.user_id !== user.id || rider.status !== 'active') {
+        throw new Error('Rider profile is not active');
+      }
+    }
 
     return {
       userId: user.id,

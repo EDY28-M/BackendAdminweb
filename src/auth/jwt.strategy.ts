@@ -13,7 +13,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     super({
       jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
       ignoreExpiration: false,
-      secretOrKey: configService.get<string>('JWT_SECRET') || 'fallback_secret',
+      secretOrKey: configService.getOrThrow<string>('JWT_SECRET'),
     });
   }
 
@@ -32,8 +32,34 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       throw new UnauthorizedException('User account is not active');
     }
 
+    if (payload.merchant_id) {
+      const merchant = await this.prisma.merchant_profiles.findUnique({
+        where: { id: payload.merchant_id },
+        select: { status: true, owner_user_id: true },
+      });
+      if (
+        !merchant ||
+        merchant.owner_user_id !== user.id ||
+        merchant.status !== 'active'
+      ) {
+        throw new UnauthorizedException('Merchant account is not active');
+      }
+    }
+
+    if (payload.rider_profile_id) {
+      const rider = await this.prisma.rider_profiles.findUnique({
+        where: { id: payload.rider_profile_id },
+        select: { status: true, user_id: true },
+      });
+      if (!rider || rider.user_id !== user.id || rider.status !== 'active') {
+        throw new UnauthorizedException('Rider account is not active');
+      }
+    }
+
+    const { password_hash: _passwordHash, ...safeUser } = user;
+
     return {
-      ...user,
+      ...safeUser,
       merchant_id: payload.merchant_id,
       rider_profile_id: payload.rider_profile_id,
     };

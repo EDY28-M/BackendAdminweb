@@ -7,8 +7,6 @@ import {
 } from './order-status.constants';
 import { OrderStatusService } from './order-status.service';
 import { PrismaService } from '../prisma/prisma.service';
-import { EventsGateway } from '../events/events.gateway';
-import { ConfigService } from '@nestjs/config';
 
 describe('isTransitionAllowed', () => {
   const TERMINAL_STATUSES = [
@@ -228,20 +226,10 @@ describe('OrderStatusService.transition — rider_assigned requires a riderUserI
     };
   }
 
-  function buildEventsGatewayStub() {
-    return { emitOrderStatusChanged: jest.fn() };
-  }
-
-  function buildConfigServiceStub() {
-    return { get: jest.fn().mockReturnValue(undefined) };
-  }
-
   it('rejects with BadRequestException before touching the database when riderUserId is missing', async () => {
     const prismaStub = buildPrismaStub();
     const service = new OrderStatusService(
       prismaStub as unknown as PrismaService,
-      buildEventsGatewayStub() as unknown as EventsGateway,
-      buildConfigServiceStub() as unknown as ConfigService,
     );
 
     await expect(
@@ -258,8 +246,6 @@ describe('OrderStatusService.transition — rider_assigned requires a riderUserI
     const prismaStub = buildPrismaStub();
     const service = new OrderStatusService(
       prismaStub as unknown as PrismaService,
-      buildEventsGatewayStub() as unknown as EventsGateway,
-      buildConfigServiceStub() as unknown as ConfigService,
     );
 
     await expect(
@@ -272,5 +258,155 @@ describe('OrderStatusService.transition — rider_assigned requires a riderUserI
     ).rejects.toThrow(BadRequestException);
 
     expect(prismaStub.orders.findUnique).not.toHaveBeenCalled();
+  });
+});
+
+describe('OrderStatusService.transition — delivery consistency & rider status', () => {
+  it('rejects assigning a paused rider', async () => {
+    const prismaStub = {
+      orders: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'order-1',
+          status: order_status_type.ready_for_pickup,
+          rider_user_id: null,
+          deliveries: { id: 'del-1', rider_profile_id: null },
+        }),
+      },
+      rider_profiles: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'rp-1',
+          user_id: 'rider-1',
+          status: 'paused',
+        }),
+      },
+      $transaction: jest.fn(),
+    };
+
+    const service = new OrderStatusService(
+      prismaStub as unknown as PrismaService,
+    );
+
+    await expect(
+      service.transition(
+        'order-1',
+        order_status_type.rider_assigned,
+        { userId: 'admin-1', source: 'admin' },
+        { riderUserId: 'rider-1' },
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    expect(prismaStub.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('marks delivery failed, clears rider_profile_id, and sets updated_at on cancellation', async () => {
+    const tx = {
+      orders: {
+        update: jest.fn().mockResolvedValue({
+          id: 'order-1',
+          status: order_status_type.cancelled,
+          rider_user_id: 'rider-1',
+          deliveries: { id: 'del-1', rider_profile_id: 'rp-1' },
+        }),
+      },
+      deliveries: {
+        update: jest.fn().mockResolvedValue({
+          id: 'del-1',
+          status: 'failed',
+          rider_profile_id: null,
+        }),
+      },
+      rider_profiles: { update: jest.fn(), updateMany: jest.fn() },
+      order_status_history: { create: jest.fn() },
+    };
+
+    const prismaStub = {
+      orders: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'order-1',
+          status: order_status_type.rider_assigned,
+          rider_user_id: 'rider-1',
+          deliveries: { id: 'del-1', rider_profile_id: 'rp-1' },
+        }),
+      },
+      $transaction: jest.fn((fn: (client: typeof tx) => unknown) => fn(tx)),
+    };
+
+    const service = new OrderStatusService(
+      prismaStub as unknown as PrismaService,
+    );
+    await service.transition(
+      'order-1',
+      order_status_type.cancelled,
+      { userId: 'admin-1', source: 'admin' },
+      { notes: 'Customer requested cancel' },
+    );
+
+    expect(tx.orders.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          status: order_status_type.cancelled,
+          updated_at: expect.any(Date),
+        }),
+      }),
+    );
+    expect(tx.deliveries.update).toHaveBeenCalledWith({
+      where: { order_id: 'order-1' },
+      data: expect.objectContaining({
+        status: 'failed',
+        rider_profile_id: null,
+        failed_at: expect.any(Date),
+        updated_at: expect.any(Date),
+      }),
+    });
+  });
+
+  it('increments rider total_deliveries inside transaction when delivered', async () => {
+    const tx = {
+      orders: {
+        update: jest.fn().mockResolvedValue({
+          id: 'order-1',
+          status: order_status_type.delivered,
+          rider_user_id: 'rider-1',
+          deliveries: { id: 'del-1', rider_profile_id: 'rp-1' },
+        }),
+      },
+      deliveries: {
+        update: jest.fn().mockResolvedValue({
+          id: 'del-1',
+          status: 'delivered',
+          rider_profile_id: 'rp-1',
+        }),
+      },
+      rider_profiles: { update: jest.fn(), updateMany: jest.fn() },
+      order_status_history: { create: jest.fn() },
+    };
+
+    const prismaStub = {
+      orders: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'order-1',
+          status: order_status_type.on_the_way,
+          rider_user_id: 'rider-1',
+          deliveries: { id: 'del-1', rider_profile_id: 'rp-1' },
+        }),
+      },
+      $transaction: jest.fn((fn: (client: typeof tx) => unknown) => fn(tx)),
+    };
+
+    const service = new OrderStatusService(
+      prismaStub as unknown as PrismaService,
+    );
+    await service.transition('order-1', order_status_type.delivered, {
+      userId: 'rider-1',
+      source: 'rider',
+    });
+
+    expect(tx.rider_profiles.update).toHaveBeenCalledWith({
+      where: { id: 'rp-1' },
+      data: {
+        total_deliveries: { increment: 1 },
+        updated_at: expect.any(Date),
+      },
+    });
   });
 });

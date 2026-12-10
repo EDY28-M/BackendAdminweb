@@ -37,7 +37,7 @@ export const ORDER_STATUS_TRANSITIONS: Record<
   ],
   [order_status_type.accepted_by_store]: [
     { to: order_status_type.preparing, actors: ['store'] },
-    { to: order_status_type.cancelled, actors: ['store'] },
+    { to: order_status_type.cancelled, actors: ['store', 'customer'] },
   ],
   [order_status_type.preparing]: [
     { to: order_status_type.ready_for_pickup, actors: ['store'] },
@@ -181,8 +181,8 @@ export const STATUS_TO_DELIVERY_STATUS: Record<
   [order_status_type.delivered]: 'delivered',
   [order_status_type.failed_delivery]: 'failed',
   [order_status_type.returned_to_store]: 'returned',
-  [order_status_type.cancelled]: null,
-  [order_status_type.rejected_by_store]: null,
+  [order_status_type.cancelled]: 'failed',
+  [order_status_type.rejected_by_store]: 'failed',
 };
 
 // rejected_by_store reuses cancelled_at — the orders table has no separate rejected_at column.

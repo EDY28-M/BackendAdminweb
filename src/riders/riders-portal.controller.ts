@@ -4,24 +4,41 @@ import {
   Post,
   Patch,
   Param,
+  ParseUUIDPipe,
   Body,
+  Query,
   UseGuards,
   Request,
   ForbiddenException,
+  HttpException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { OrderStatusService } from '../orders/order-status.service';
 import { order_status_type } from '@prisma/client';
 import { RiderOrderActionDto } from './dto/rider-order-action.dto';
+import {
+  RiderLocationDto,
+  RiderAvailabilityDto,
+} from './dto/rider-location.dto';
+import { ConfigService } from '@nestjs/config';
+import { RateLimit, RateLimitGuard } from '../common/guards/rate-limit.guard';
+import { parseQueryLimit } from '../common/pagination';
 
 interface RequestWithRiderUser {
   user: { id: string; rider_profile_id?: string };
 }
 
-const AVAILABLE_ORDERS_INCLUDE = {
+const ACTIVE_ORDERS_INCLUDE = {
   stores: true,
-  store_branches: true,
+  store_branches: {
+    include: {
+      addresses: {
+        select: { latitude: true, longitude: true, address_line1: true },
+      },
+    },
+  },
   addresses: true,
 } as const;
 
@@ -31,10 +48,96 @@ export class RidersPortalController {
   constructor(
     private readonly prisma: PrismaService,
     private readonly orderStatusService: OrderStatusService,
+    private readonly config: ConfigService,
   ) {}
 
+  @UseGuards(RateLimitGuard)
+  @RateLimit({ limit: 30, windowMs: 60_000 })
+  @Patch('location')
+  updateLocation(
+    @Request() req: RequestWithRiderUser,
+    @Body() dto: RiderLocationDto,
+  ) {
+    return this.relay(req, 'location', dto);
+  }
+
+  @Patch('availability')
+  updateAvailability(
+    @Request() req: RequestWithRiderUser,
+    @Body() dto: RiderAvailabilityDto,
+  ) {
+    return this.relay(req, 'availability', dto);
+  }
+
+  private async relay(
+    req: RequestWithRiderUser,
+    action: 'location' | 'availability',
+    dto: RiderLocationDto | RiderAvailabilityDto,
+  ) {
+    if (!req.user.rider_profile_id)
+      throw new ForbiddenException('Se requiere perfil de repartidor');
+    const url = this.config.get<string>('APP_BACKEND_INTERNAL_URL');
+    const secret = this.config.get<string>('INTERNAL_EVENTS_SECRET');
+    if (!url || !secret)
+      throw new ServiceUnavailableException(
+        'Servicio de ubicación no configurado',
+      );
+    let response: Response;
+    try {
+      response = await fetch(`${url}/api/internal/riders/${action}`, {
+        method: 'PATCH',
+        headers: {
+          'content-type': 'application/json',
+          'x-internal-secret': secret,
+        },
+        body: JSON.stringify({ ...dto, actor_id: req.user.id }),
+        signal: AbortSignal.timeout(5000),
+      });
+    } catch {
+      throw new ServiceUnavailableException(
+        'Servicio de ubicación no disponible',
+      );
+    }
+
+    const rawText = await response.text();
+    let body: { message?: string; data?: unknown } | null = null;
+    if (rawText) {
+      try {
+        const parsed: unknown = JSON.parse(rawText);
+        if (parsed && typeof parsed === 'object') {
+          body = parsed as { message?: string; data?: unknown };
+        }
+      } catch {
+        throw new ServiceUnavailableException(
+          'Respuesta inválida del servicio de ubicación',
+        );
+      }
+    }
+
+    if (!response.ok) {
+      if (!body || response.status >= 500) {
+        throw new ServiceUnavailableException(
+          body?.message ?? 'Servicio de ubicación no disponible',
+        );
+      }
+      throw new HttpException(
+        body.message ?? 'No se pudo actualizar el repartidor',
+        response.status,
+      );
+    }
+    if (!body) {
+      throw new ServiceUnavailableException(
+        'Respuesta vacía del servicio de ubicación',
+      );
+    }
+    return body.data;
+  }
+
   @Get('orders/available')
-  getAvailableOrders(@Request() req: RequestWithRiderUser) {
+  getAvailableOrders(
+    @Request() req: RequestWithRiderUser,
+    @Query('limit') limit?: string,
+  ) {
     if (!req.user?.rider_profile_id) {
       throw new ForbiddenException(
         'No tienes un perfil de repartidor asociado',
@@ -46,12 +149,20 @@ export class RidersPortalController {
         rider_user_id: null,
       },
       orderBy: { ready_for_pickup_at: 'asc' },
-      include: AVAILABLE_ORDERS_INCLUDE,
+      include: {
+        stores: true,
+        store_branches: true,
+        addresses: { select: { district: true, city: true } },
+      },
+      take: parseQueryLimit(limit),
     });
   }
 
   @Get('orders/active')
-  getActiveOrders(@Request() req: RequestWithRiderUser) {
+  getActiveOrders(
+    @Request() req: RequestWithRiderUser,
+    @Query('limit') limit?: string,
+  ) {
     if (!req.user?.rider_profile_id) {
       throw new ForbiddenException(
         'No tienes un perfil de repartidor asociado',
@@ -70,12 +181,16 @@ export class RidersPortalController {
           ],
         },
       },
-      include: AVAILABLE_ORDERS_INCLUDE,
+      include: ACTIVE_ORDERS_INCLUDE,
+      take: parseQueryLimit(limit),
     });
   }
 
   @Post('orders/:id/accept')
-  acceptOrder(@Request() req: RequestWithRiderUser, @Param('id') id: string) {
+  acceptOrder(
+    @Request() req: RequestWithRiderUser,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
     if (!req.user?.rider_profile_id) {
       throw new ForbiddenException(
         'No tienes un perfil de repartidor asociado',
@@ -90,7 +205,10 @@ export class RidersPortalController {
   }
 
   @Post('orders/:id/reject')
-  rejectOrder(@Request() req: RequestWithRiderUser, @Param('id') id: string) {
+  rejectOrder(
+    @Request() req: RequestWithRiderUser,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
     // Ownership is enforced by OrderStatusService.transition itself: the
     // rider_assigned -> ready_for_pickup row has requiresAssignedRider: true,
     // so transition() already throws ForbiddenException when the caller isn't
@@ -105,7 +223,7 @@ export class RidersPortalController {
   @Patch('orders/:id/status')
   updateOrderStatus(
     @Request() req: RequestWithRiderUser,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: RiderOrderActionDto,
   ) {
     // Same reasoning as reject(): every row a rider can target here

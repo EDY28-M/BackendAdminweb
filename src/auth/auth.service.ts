@@ -1,4 +1,8 @@
-import { Injectable, UnauthorizedException } from '@nestjs/common';
+import {
+  Injectable,
+  UnauthorizedException,
+  ForbiddenException,
+} from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { PrismaService } from '../prisma/prisma.service';
 import * as bcrypt from 'bcrypt';
@@ -25,11 +29,11 @@ export class AuthService {
       throw new UnauthorizedException('Invalid credentials or inactive user');
     }
 
-    // Verify it's an admin (platform scope)
-    const isPlatformAdmin = user.user_roles.some(
-      (ur: any) => ur.scope_type === 'platform',
+    // Verify it's an admin by role code (not scope_type, since customers/riders also have platform scope)
+    const isAdmin = user.user_roles.some(
+      (ur: any) => ur.roles?.code === 'admin',
     );
-    if (!isPlatformAdmin) {
+    if (!isAdmin) {
       throw new UnauthorizedException('User does not have admin privileges');
     }
 
@@ -44,7 +48,9 @@ export class AuthService {
     const payload = {
       sub: user.id,
       email: user.email,
-      roles: user.user_roles.map((ur: any) => ur.scope_type),
+      roles: user.user_roles
+        .map((ur: any) => ur.roles?.code)
+        .filter((code: string | undefined): code is string => Boolean(code)),
     };
 
     return {
@@ -91,6 +97,10 @@ export class AuthService {
     }
 
     const merchant = user.merchant_profiles[0];
+    if (merchant.status !== 'active') {
+      throw new ForbiddenException('Tu cuenta de comercio no está activa');
+    }
+
     const payload = {
       sub: user.id,
       email: user.email,
@@ -136,14 +146,14 @@ export class AuthService {
       );
     }
 
-    // Whitelist, not a blacklist of suspended/rejected: a rider still in
-    // pending_review hasn't been approved yet and must not be able to log
-    // in and take orders just because they signed up.
-    if (riderProfile.status !== 'active' && riderProfile.status !== 'paused') {
+    // Only active riders may log in, matching JwtStrategy and EventsGateway.
+    if (riderProfile.status !== 'active') {
       const message =
         riderProfile.status === 'pending_review'
           ? 'Tu cuenta de repartidor está pendiente de aprobación'
-          : 'Tu cuenta de repartidor está suspendida';
+          : riderProfile.status === 'paused'
+            ? 'Tu cuenta de repartidor está pausada'
+            : 'Tu cuenta de repartidor está suspendida';
       throw new UnauthorizedException(message);
     }
 

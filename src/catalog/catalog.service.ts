@@ -1,6 +1,12 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { Prisma } from '@prisma/client';
+import { DEFAULT_QUERY_LIMIT } from '../common/pagination';
+import { CreateCatalogCategoryDto } from './dto/catalog.dto';
 
 @Injectable()
 export class CatalogService {
@@ -11,52 +17,64 @@ export class CatalogService {
     catalogItemId: string,
     priceAmount: number,
     isActive: boolean,
+    tx: Prisma.TransactionClient | PrismaService = this.prisma,
   ) {
-    const branches = await this.prisma.store_branches.findMany({
+    const branches = await tx.store_branches.findMany({
       where: { store_id: storeId, status: 'active' },
       select: { id: true },
     });
     if (branches.length === 0) return;
 
-    for (const branch of branches) {
-      const existing = await this.prisma.branch_catalog_items.findFirst({
-        where: {
-          branch_id: branch.id,
-          catalog_item_id: catalogItemId,
-          variant_id: null,
+    const branchIds = branches.map((b) => b.id);
+    const existing = await tx.branch_catalog_items.findMany({
+      where: {
+        branch_id: { in: branchIds },
+        catalog_item_id: catalogItemId,
+        variant_id: null,
+      },
+      select: { id: true, branch_id: true },
+    });
+
+    const existingBranchIds = new Set(existing.map((item) => item.branch_id));
+    const existingIds = existing.map((item) => item.id);
+
+    if (existingIds.length > 0) {
+      await tx.branch_catalog_items.updateMany({
+        where: { id: { in: existingIds } },
+        data: {
+          price_amount: priceAmount,
+          is_available: isActive,
+          updated_at: new Date(),
         },
       });
-      if (existing) {
-        await this.prisma.branch_catalog_items.update({
-          where: { id: existing.id },
-          data: {
-            price_amount: priceAmount,
-            is_available: isActive,
-          },
-        });
-      } else {
-        await this.prisma.branch_catalog_items.create({
-          data: {
-            branch_id: branch.id,
-            catalog_item_id: catalogItemId,
-            variant_id: null,
-            price_amount: priceAmount,
-            is_available: isActive,
-            availability_mode: 'manual',
-            stock_qty: null,
-          },
-        });
-      }
+    }
+
+    const missingBranchIds = branchIds.filter(
+      (branchId) => !existingBranchIds.has(branchId),
+    );
+    if (missingBranchIds.length > 0) {
+      await tx.branch_catalog_items.createMany({
+        data: missingBranchIds.map((branchId) => ({
+          branch_id: branchId,
+          catalog_item_id: catalogItemId,
+          variant_id: null,
+          price_amount: priceAmount,
+          is_available: isActive,
+          availability_mode: 'manual',
+          stock_qty: null,
+        })),
+      });
     }
   }
 
-  async findAll() {
+  async findAll(take = DEFAULT_QUERY_LIMIT) {
     return this.prisma.catalog_items.findMany({
       include: {
         stores: true,
         catalog_categories: true,
       },
-      orderBy: { created_at: 'desc' }
+      orderBy: { created_at: 'desc' },
+      take,
     });
   }
 
@@ -64,7 +82,7 @@ export class CatalogService {
     if (!storeId) return [];
     return this.prisma.catalog_categories.findMany({
       where: { store_id: storeId, is_active: true },
-      orderBy: { name: 'asc' }
+      orderBy: { name: 'asc' },
     });
   }
 
@@ -74,57 +92,142 @@ export class CatalogService {
       include: {
         stores: true,
         catalog_categories: true,
-      }
+      },
     });
     if (!item) throw new NotFoundException('Product not found');
     return item;
   }
 
-  async update(id: string, updateData: Prisma.catalog_itemsUpdateInput) {
+  private resolveOfferState(params: {
+    basePrice: number;
+    isOnOffer: boolean;
+    rawOfferPrice: unknown;
+  }): number | null {
+    if (!params.isOnOffer) {
+      return null;
+    }
+    if (params.rawOfferPrice == null) {
+      return null;
+    }
+    const offerPrice = Number(params.rawOfferPrice);
+    if (
+      !Number.isFinite(offerPrice) ||
+      offerPrice <= 0 ||
+      offerPrice >= params.basePrice
+    ) {
+      throw new BadRequestException(
+        'Offer price must be greater than 0 and less than base price',
+      );
+    }
+    return offerPrice;
+  }
+
+  async update(
+    id: string,
+    updateData: Prisma.catalog_itemsUncheckedUpdateInput,
+  ) {
     const current = await this.prisma.catalog_items.findUnique({
       where: { id },
-      select: { id: true, store_id: true, base_price_amount: true, is_active: true },
+      select: {
+        id: true,
+        base_price_amount: true,
+        is_on_offer: true,
+        offer_price_amount: true,
+      },
     });
     if (!current) throw new NotFoundException('Product not found');
 
-    const updated = await this.prisma.catalog_items.update({
-      where: { id },
-      data: updateData
-    });
-
-    const nextPrice =
+    const nextBasePrice =
       updateData.base_price_amount !== undefined
-        ? Number(updateData.base_price_amount as unknown)
+        ? Number(updateData.base_price_amount)
         : Number(current.base_price_amount);
-    const nextIsActive =
-      updateData.is_active !== undefined
-        ? Boolean(updateData.is_active)
-        : current.is_active;
+    if (!Number.isFinite(nextBasePrice) || nextBasePrice < 0) {
+      throw new BadRequestException(
+        'Base price must be a number greater than or equal to 0',
+      );
+    }
 
-    await this.syncBranchCatalogItems(
-      current.store_id,
-      current.id,
-      nextPrice,
-      nextIsActive,
-    );
+    const nextIsOnOffer =
+      updateData.is_on_offer !== undefined
+        ? Boolean(updateData.is_on_offer)
+        : current.is_on_offer;
 
-    return updated;
+    const normalizedUpdate: Prisma.catalog_itemsUncheckedUpdateInput = {
+      ...updateData,
+      updated_at: new Date(),
+    };
+
+    if (
+      nextIsOnOffer ||
+      updateData.is_on_offer === false ||
+      updateData.offer_price_amount !== undefined
+    ) {
+      normalizedUpdate.offer_price_amount = this.resolveOfferState({
+        basePrice: nextBasePrice,
+        isOnOffer: nextIsOnOffer,
+        rawOfferPrice:
+          updateData.offer_price_amount !== undefined
+            ? updateData.offer_price_amount
+            : current.offer_price_amount,
+      });
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await tx.catalog_items.update({
+        where: { id },
+        data: normalizedUpdate,
+      });
+
+      await this.syncBranchCatalogItems(
+        updated.store_id,
+        updated.id,
+        Number(updated.base_price_amount),
+        updated.is_active,
+        tx,
+      );
+
+      return updated;
+    });
   }
 
   async create(createData: Prisma.catalog_itemsUncheckedCreateInput) {
-    const item = await this.prisma.catalog_items.create({
-      data: createData
+    const basePrice = Number(createData.base_price_amount);
+    if (!Number.isFinite(basePrice) || basePrice < 0) {
+      throw new BadRequestException(
+        'Base price must be a number greater than or equal to 0',
+      );
+    }
+
+    const isOnOffer = Boolean(createData.is_on_offer);
+    const offerPrice = this.resolveOfferState({
+      basePrice,
+      isOnOffer,
+      rawOfferPrice: createData.offer_price_amount,
     });
-    await this.syncBranchCatalogItems(
-      item.store_id,
-      item.id,
-      Number(item.base_price_amount),
-      item.is_active,
-    );
-    return item;
+
+    const normalizedCreate: Prisma.catalog_itemsUncheckedCreateInput = {
+      ...createData,
+      base_price_amount: basePrice,
+      is_on_offer: isOnOffer,
+      offer_price_amount: offerPrice,
+    };
+
+    return this.prisma.$transaction(async (tx) => {
+      const item = await tx.catalog_items.create({
+        data: normalizedCreate,
+      });
+      await this.syncBranchCatalogItems(
+        item.store_id,
+        item.id,
+        Number(item.base_price_amount),
+        item.is_active,
+        tx,
+      );
+      return item;
+    });
   }
 
-  async createCategory(data: any) {
+  async createCategory(data: CreateCatalogCategoryDto) {
     const slug = data.name
       .toLowerCase()
       .replace(/[^\w\s-]/g, '')
@@ -135,9 +238,9 @@ export class CatalogService {
       data: {
         store_id: data.store_id,
         name: data.name,
-        slug: slug,
-        is_active: true
-      }
+        slug,
+        is_active: true,
+      },
     });
   }
 }

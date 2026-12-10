@@ -4,3 +4,7 @@ node_modules
 
 /generated/prisma
 uploads/
+serviceAccountKey.json
+dist/
+
+.DS_Store

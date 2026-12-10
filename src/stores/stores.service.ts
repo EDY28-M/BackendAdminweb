@@ -1,19 +1,32 @@
-import { Injectable, NotFoundException, ConflictException } from '@nestjs/common';
+import {
+  Injectable,
+  NotFoundException,
+  ConflictException,
+  BadRequestException,
+} from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { Prisma } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
+import { DEFAULT_QUERY_LIMIT } from '../common/pagination';
+import {
+  CreateBusinessCategoryDto,
+  CreateMerchantDto,
+  UpdateBusinessCategoryDto,
+  UpdateMerchantDto,
+} from './dto/store.dto';
 
 @Injectable()
 export class StoresService {
   constructor(private prisma: PrismaService) {}
 
-  async findAll() {
+  async findAll(take = DEFAULT_QUERY_LIMIT) {
     return this.prisma.stores.findMany({
       include: {
         merchant_profiles: { include: { users: { select: { first_name: true, last_name: true, email: true, phone_e164: true } } } },
         business_categories: true,
       },
-      orderBy: { created_at: 'desc' }
+      orderBy: { created_at: 'desc' },
+      take,
     });
   }
 
@@ -47,7 +60,7 @@ export class StoresService {
     return store;
   }
 
-  async update(id: string, updateData: Prisma.storesUpdateInput) {
+  async update(id: string, updateData: Prisma.storesUncheckedUpdateInput) {
     return this.prisma.stores.update({
       where: { id },
       data: updateData
@@ -55,8 +68,9 @@ export class StoresService {
   }
 
   async create(createData: Prisma.storesUncheckedCreateInput) {
-    // Forzar status 'active' — toda tienda creada desde admin debe aparecer en la app
-    const storeData = { ...createData, status: 'active' as any };
+    // Las tiendas nacen en borrador ('draft'): el admin las publica manualmente
+    // (botón "Publicar") para que recién ahí aparezcan en la app.
+    const storeData = { ...createData, status: (createData.status ?? 'draft') as any };
 
     return this.prisma.$transaction(async (tx) => {
       const store = await tx.stores.create({ data: storeData });
@@ -76,8 +90,8 @@ export class StoresService {
         },
       });
 
-      // Crear un branch activo para que la tienda aparezca en la app
-      await tx.store_branches.create({
+      // Create an active primary branch and default 10 km delivery zone so checkout never fails with 503.
+      const branch = await tx.store_branches.create({
         data: {
           store_id: store.id,
           address_id: address.id,
@@ -88,31 +102,63 @@ export class StoresService {
         },
       });
 
+      await tx.delivery_zones.create({
+        data: {
+          branch_id: branch.id,
+          name: 'Zona principal (10 km)',
+          zone_type: 'radius',
+          center_lat: address.latitude,
+          center_lng: address.longitude,
+          radius_meters: 10000,
+          base_fee_amount: 4.0,
+          per_km_fee_amount: 0,
+          min_eta_minutes: 20,
+          max_eta_minutes: 45,
+          is_active: true,
+          priority: 1,
+        },
+      });
+
       return store;
     });
   }
 
-  async createCategory(data: any) {
+  async createCategory(data: CreateBusinessCategoryDto) {
     const code = data.name
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
       .toUpperCase()
       .replace(/[^A-Z0-9\s]/g, '')
+      .trim()
       .replace(/\s+/g, '_')
       .substring(0, 50);
 
-    return this.prisma.business_categories.create({
-      data: {
-        name: data.name,
-        code: code,
-        bg_color: data.bg_color ?? null,
-        is_active: true,
-      },
-    });
+    if (!code) {
+      throw new BadRequestException(
+        'El nombre de la categoría debe contener letras o números',
+      );
+    }
+
+    try {
+      return await this.prisma.business_categories.create({
+        data: {
+          name: data.name,
+          code,
+          bg_color: data.bg_color ?? null,
+          is_active: true,
+        },
+      });
+    } catch (error: any) {
+      if (error?.code === 'P2002') {
+        throw new ConflictException(
+          'Ya existe una categoría con ese nombre o código',
+        );
+      }
+      throw error;
+    }
   }
 
-  async updateCategory(
-    id: string,
-    data: Prisma.business_categoriesUpdateInput,
-  ) {
+  async updateCategory(id: string, data: UpdateBusinessCategoryDto) {
     const category = await this.prisma.business_categories.findUnique({
       where: { id },
     });
@@ -121,8 +167,9 @@ export class StoresService {
     return this.prisma.business_categories.update({
       where: { id },
       data: {
-        name: data.name,
-        bg_color: data.bg_color,
+        ...(data.name !== undefined && { name: data.name }),
+        ...(data.bg_color !== undefined && { bg_color: data.bg_color }),
+        ...(data.is_active !== undefined && { is_active: data.is_active }),
       },
     });
   }
@@ -141,7 +188,7 @@ export class StoresService {
     });
   }
 
-  async createMerchant(data: any) {
+  async createMerchant(data: CreateMerchantDto) {
     const { email, password, first_name, last_name, business_name, legal_name, tax_id, phone } = data;
 
     try {
@@ -212,7 +259,7 @@ export class StoresService {
     }
   }
 
-  async updateMerchant(id: string, data: any) {
+  async updateMerchant(id: string, data: UpdateMerchantDto) {
     const merchant = await this.prisma.merchant_profiles.findUnique({
       where: { id },
       include: { users: true },
@@ -251,5 +298,24 @@ export class StoresService {
       where: { id },
       include: { users: { select: { first_name: true, last_name: true, email: true, phone_e164: true } } },
     });
+  }
+
+  async remove(id: string) {
+    const store = await this.prisma.stores.findUnique({ where: { id } });
+    if (!store) throw new NotFoundException('Tienda no encontrada');
+
+    try {
+      await this.prisma.stores.delete({ where: { id } });
+      return { success: true };
+    } catch (error: any) {
+      // FK constraint (P2003/P2014): la tienda tiene pedidos u otros registros
+      // que impiden borrarla sin perder historial. Se sugiere despublicarla.
+      if (error.code === 'P2003' || error.code === 'P2014') {
+        throw new ConflictException(
+          'No se puede eliminar: esta tienda tiene pedidos u otros registros asociados. Despublícala en su lugar para ocultarla de la app sin perder el historial.',
+        );
+      }
+      throw error;
+    }
   }
 }

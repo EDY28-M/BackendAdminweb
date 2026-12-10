@@ -1,12 +1,15 @@
 import { Injectable, NotFoundException, ConflictException } from '@nestjs/common';
+import { rider_status_type } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import * as bcrypt from 'bcrypt';
+import { DEFAULT_QUERY_LIMIT } from '../common/pagination';
+import { CreateRiderDto } from './dto/rider.dto';
 
 @Injectable()
 export class RidersService {
   constructor(private prisma: PrismaService) {}
 
-  async findAll() {
+  async findAll(take = DEFAULT_QUERY_LIMIT) {
     return this.prisma.rider_profiles.findMany({
       include: {
         users: {
@@ -14,6 +17,7 @@ export class RidersService {
         },
       },
       orderBy: { created_at: 'desc' },
+      take,
     });
   }
 
@@ -21,24 +25,25 @@ export class RidersService {
     const rider = await this.prisma.rider_profiles.findUnique({
       where: { id },
       include: {
-        users: true,
+        users: {
+          select: {
+            id: true,
+            first_name: true,
+            last_name: true,
+            email: true,
+            phone_e164: true,
+            photo_url: true,
+            status: true,
+            created_at: true,
+          },
+        },
       },
     });
     if (!rider) throw new NotFoundException('Repartidor no encontrado');
     return rider;
   }
 
-  async create(data: {
-    first_name: string;
-    last_name: string;
-    email: string;
-    phone?: string;
-    password: string;
-    document_type: string;
-    document_number: string;
-    vehicle_type: 'bici' | 'moto' | 'auto';
-    vehicle_plate?: string;
-  }) {
+  async create(data: CreateRiderDto) {
     const { email, password, first_name, last_name, phone, document_type, document_number, vehicle_type, vehicle_plate } = data;
 
     try {
@@ -98,10 +103,10 @@ export class RidersService {
     }
   }
 
-  async updateStatus(id: string, status: string) {
+  async updateStatus(id: string, status: rider_status_type) {
     return this.prisma.rider_profiles.update({
       where: { id },
-      data: { status: status as any },
+      data: { status, updated_at: new Date() },
     });
   }
 }
