@@ -23,6 +23,11 @@ export class RiderLocationDto {
   @Min(0)
   @Max(9999)
   accuracy_meters?: number;
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  @Max(200)
+  speed_kph?: number;
 }
 
 export class RiderAvailabilityDto {

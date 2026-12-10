@@ -13,7 +13,6 @@ import {
   HttpException,
   ServiceUnavailableException,
 } from '@nestjs/common';
-import { PrismaService } from '../prisma/prisma.service';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { OrderStatusService } from '../orders/order-status.service';
 import { order_status_type } from '@prisma/client';
@@ -25,31 +24,30 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { RateLimit, RateLimitGuard } from '../common/guards/rate-limit.guard';
 import { parseQueryLimit } from '../common/pagination';
+import { RidersPortalService } from './riders-portal.service';
 
 interface RequestWithRiderUser {
   user: { id: string; rider_profile_id?: string };
 }
 
-const ACTIVE_ORDERS_INCLUDE = {
-  stores: true,
-  store_branches: {
-    include: {
-      addresses: {
-        select: { latitude: true, longitude: true, address_line1: true },
-      },
-    },
-  },
-  addresses: true,
-} as const;
-
 @UseGuards(JwtAuthGuard)
 @Controller('rider')
 export class RidersPortalController {
   constructor(
-    private readonly prisma: PrismaService,
     private readonly orderStatusService: OrderStatusService,
     private readonly config: ConfigService,
+    private readonly portal: RidersPortalService,
   ) {}
+
+  private riderProfileId(req: RequestWithRiderUser): string {
+    const riderProfileId = req.user?.rider_profile_id;
+    if (!riderProfileId) {
+      throw new ForbiddenException(
+        'No tienes un perfil de repartidor asociado',
+      );
+    }
+    return riderProfileId;
+  }
 
   @UseGuards(RateLimitGuard)
   @RateLimit({ limit: 30, windowMs: 60_000 })
@@ -74,8 +72,7 @@ export class RidersPortalController {
     action: 'location' | 'availability',
     dto: RiderLocationDto | RiderAvailabilityDto,
   ) {
-    if (!req.user.rider_profile_id)
-      throw new ForbiddenException('Se requiere perfil de repartidor');
+    this.riderProfileId(req);
     const url = this.config.get<string>('APP_BACKEND_INTERNAL_URL');
     const secret = this.config.get<string>('INTERNAL_EVENTS_SECRET');
     if (!url || !secret)
@@ -133,29 +130,18 @@ export class RidersPortalController {
     return body.data;
   }
 
+  @Get('me')
+  getProfile(@Request() req: RequestWithRiderUser) {
+    return this.portal.profile(req.user.id, this.riderProfileId(req));
+  }
+
   @Get('orders/available')
   getAvailableOrders(
     @Request() req: RequestWithRiderUser,
     @Query('limit') limit?: string,
   ) {
-    if (!req.user?.rider_profile_id) {
-      throw new ForbiddenException(
-        'No tienes un perfil de repartidor asociado',
-      );
-    }
-    return this.prisma.orders.findMany({
-      where: {
-        status: order_status_type.ready_for_pickup,
-        rider_user_id: null,
-      },
-      orderBy: { ready_for_pickup_at: 'asc' },
-      include: {
-        stores: true,
-        store_branches: true,
-        addresses: { select: { district: true, city: true } },
-      },
-      take: parseQueryLimit(limit),
-    });
+    this.riderProfileId(req);
+    return this.portal.available(parseQueryLimit(limit));
   }
 
   @Get('orders/active')
@@ -163,27 +149,17 @@ export class RidersPortalController {
     @Request() req: RequestWithRiderUser,
     @Query('limit') limit?: string,
   ) {
-    if (!req.user?.rider_profile_id) {
-      throw new ForbiddenException(
-        'No tienes un perfil de repartidor asociado',
-      );
-    }
-    return this.prisma.orders.findMany({
-      where: {
-        rider_user_id: req.user.id,
-        status: {
-          in: [
-            order_status_type.rider_assigned,
-            order_status_type.picked_up,
-            order_status_type.on_the_way,
-            // Still the rider's responsibility: they must retry or return it to the store.
-            order_status_type.failed_delivery,
-          ],
-        },
-      },
-      include: ACTIVE_ORDERS_INCLUDE,
-      take: parseQueryLimit(limit),
-    });
+    this.riderProfileId(req);
+    return this.portal.active(req.user.id, parseQueryLimit(limit));
+  }
+
+  @Get('orders/history')
+  getOrderHistory(
+    @Request() req: RequestWithRiderUser,
+    @Query('limit') limit?: string,
+  ) {
+    this.riderProfileId(req);
+    return this.portal.history(req.user.id, parseQueryLimit(limit));
   }
 
   @Post('orders/:id/accept')
@@ -191,11 +167,7 @@ export class RidersPortalController {
     @Request() req: RequestWithRiderUser,
     @Param('id', ParseUUIDPipe) id: string,
   ) {
-    if (!req.user?.rider_profile_id) {
-      throw new ForbiddenException(
-        'No tienes un perfil de repartidor asociado',
-      );
-    }
+    this.riderProfileId(req);
     return this.orderStatusService.transition(
       id,
       order_status_type.rider_assigned,

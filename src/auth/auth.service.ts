@@ -7,12 +7,14 @@ import { JwtService } from '@nestjs/jwt';
 import { PrismaService } from '../prisma/prisma.service';
 import * as bcrypt from 'bcrypt';
 import { LoginDto } from './dto/login.dto';
+import { RiderSessionService } from './rider-session.service';
 
 @Injectable()
 export class AuthService {
   constructor(
     private prisma: PrismaService,
     private jwtService: JwtService,
+    private riderSessions: RiderSessionService,
   ) {}
 
   async loginAdmin(loginDto: LoginDto) {
@@ -165,15 +167,14 @@ export class AuthService {
       throw new UnauthorizedException('Credenciales inválidas');
     }
 
-    const payload = {
-      sub: user.id,
+    const tokens = await this.riderSessions.issue({
+      userId: user.id,
       email: user.email,
-      rider_profile_id: riderProfile.id,
-      scope: 'rider',
-    };
+      riderProfileId: riderProfile.id,
+    });
 
     return {
-      access_token: this.jwtService.sign(payload),
+      ...tokens,
       user: {
         id: user.id,
         email: user.email,

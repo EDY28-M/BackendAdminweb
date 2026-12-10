@@ -5,6 +5,7 @@ import { JwtModule } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { PassportModule } from '@nestjs/passport';
 import { JwtStrategy } from './jwt.strategy';
+import { RiderSessionService } from './rider-session.service';
 
 @Module({
   imports: [
@@ -13,12 +14,14 @@ import { JwtStrategy } from './jwt.strategy';
       inject: [ConfigService],
       useFactory: (config: ConfigService): any => ({
         secret: config.getOrThrow<string>('JWT_SECRET'),
-        signOptions: { expiresIn: config.get<string>('JWT_EXPIRES_IN') || '24h' },
+        signOptions: {
+          expiresIn: config.get<string>('JWT_EXPIRES_IN') || '24h',
+        },
       }),
     }),
   ],
   controllers: [AuthController],
-  providers: [AuthService, JwtStrategy],
+  providers: [AuthService, RiderSessionService, JwtStrategy],
   exports: [AuthService],
 })
 export class AuthModule {}
