@@ -50,7 +50,7 @@ export class RidersPortalController {
   }
 
   @UseGuards(RateLimitGuard)
-  @RateLimit({ limit: 30, windowMs: 60_000 })
+  @RateLimit({ limit: 45, windowMs: 60_000 })
   @Patch('location')
   updateLocation(
     @Request() req: RequestWithRiderUser,

@@ -1,0 +1,15 @@
+node_modules
+dist
+.git
+.env
+.env.*
+serviceAccountKey.json
+uploads
+*.sql
+*.log
+*.txt
+test
+test_*.js
+create_admin.js
+Dockerfile
+.dockerignore
