@@ -1,9 +1,9 @@
 import { PrismaClient } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
+import { SEED_PASSWORD } from './seed-password';
 
 const prisma = new PrismaClient();
 
-const DEFAULT_PASSWORD = 'Fastgo2026!';
 const TARGET_PRODUCTS_PER_STORE = 170;
 const TARGET_RIDERS = 25;
 
@@ -70,7 +70,7 @@ async function ensureUser(data: {
   phone?: string;
   roleCode: string;
 }) {
-  const passwordHash = await bcrypt.hash(DEFAULT_PASSWORD, 10);
+  const passwordHash = await bcrypt.hash(SEED_PASSWORD, 10);
   let user = await prisma.users.findUnique({ where: { email: data.email } });
 
   if (!user) {
@@ -603,7 +603,6 @@ async function main() {
   console.log(`Riders totales: ${totals[3]}`);
   console.log(`Usuarios totales: ${totals[4]}`);
   console.log(`Validacion imagenes farmacia: checked=${validation.checked}, ok=${validation.ok}, failed=${validation.failed}`);
-  console.log(`Password para cuentas creadas: ${DEFAULT_PASSWORD}`);
 }
 
 main()

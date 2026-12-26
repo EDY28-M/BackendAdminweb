@@ -1,5 +1,6 @@
 import { PrismaClient } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
+import { SEED_PASSWORD } from './prisma/seed-password';
 
 const prisma = new PrismaClient();
 
@@ -18,7 +19,7 @@ async function main() {
   });
 
   // 2. Hash password
-  const passwordHash = await bcrypt.hash('admin123', 10);
+  const passwordHash = await bcrypt.hash(SEED_PASSWORD, 10);
 
   // 3. Create Admin User
   let admin = await prisma.users.findUnique({ where: { email: 'admin@appmaestra.com' } });
@@ -41,7 +42,7 @@ async function main() {
       where: { id: admin.id },
       data: { password_hash: passwordHash, status: 'active' },
     });
-    console.log(`Admin user already exists. Updated password to admin123.`);
+    console.log(`Admin user already exists. Updated its password.`);
   }
 
   // 4. Assign 'platform' role_scope to this user (Global Admin)
@@ -60,7 +61,7 @@ async function main() {
     console.log('Assigned platform role to admin.');
   }
 
-  console.log('Seeding Complete! You can login with admin@appmaestra.com / admin123');
+  console.log('Seeding Complete!');
 }
 
 main()

@@ -1,5 +1,6 @@
 import { PrismaClient } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
+import { SEED_PASSWORD } from './seed-password';
 
 const prisma = new PrismaClient();
 
@@ -20,7 +21,7 @@ async function main() {
     adminUser = await prisma.users.create({
       data: {
         email: 'admin@admin.com',
-        password_hash: await bcrypt.hash('admin123', 10),
+        password_hash: await bcrypt.hash(SEED_PASSWORD, 10),
         auth_provider: 'email',
         first_name: 'Admin',
         last_name: 'Sistema',
@@ -39,7 +40,7 @@ async function main() {
     merchantUser = await prisma.users.create({
       data: {
         email: 'junior@fastgo.com',
-        password_hash: await bcrypt.hash('merchant123', 10),
+        password_hash: await bcrypt.hash(SEED_PASSWORD, 10),
         auth_provider: 'email',
         first_name: 'JUNIOR',
         last_name: 'BARDALES',

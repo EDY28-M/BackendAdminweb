@@ -8,3 +8,13 @@ serviceAccountKey.json
 dist/
 
 .DS_Store
+
+# Credentials and database copies: keep them on this machine only
+.env.*
+!.env.example
+*serviceAccount*.json
+*firebase-adminsdk*.json
+*.dump
+backup_*.sql
+seed_admin.sql
+create_admin.js

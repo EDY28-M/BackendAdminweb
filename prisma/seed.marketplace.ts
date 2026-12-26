@@ -1,9 +1,9 @@
 import { PrismaClient } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
+import { SEED_PASSWORD } from './seed-password';
 
 const prisma = new PrismaClient();
 
-const DEFAULT_PASSWORD = 'Fastgo2026!';
 
 function slugify(input: string): string {
   return input
@@ -54,7 +54,7 @@ async function ensureUserWithRole(data: {
   roleCode: string;
   photoUrl?: string;
 }) {
-  const passwordHash = await bcrypt.hash(DEFAULT_PASSWORD, 10);
+  const passwordHash = await bcrypt.hash(SEED_PASSWORD, 10);
 
   let user = await prisma.users.findUnique({ where: { email: data.email } });
 
@@ -1434,7 +1434,6 @@ async function main() {
   console.log(`Perfiles cliente: ${counts[7]}`);
   console.log(`Perfiles rider: ${counts[8]}`);
   console.log(`Pedidos: ${counts[9]}`);
-  console.log(`Password por defecto para cuentas nuevas: ${DEFAULT_PASSWORD}`);
 }
 
 main()
