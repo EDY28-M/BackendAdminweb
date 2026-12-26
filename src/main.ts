@@ -8,6 +8,7 @@ import type { NextFunction, Request, Response } from 'express';
 import { join } from 'path';
 import { corsOriginValidator } from './common/cors';
 import { PrismaExceptionFilter } from './common/filters/prisma-exception.filter';
+import { uploadThumbnails } from './common/upload-thumbnails';
 
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
@@ -27,7 +28,9 @@ async function bootstrap() {
     next();
   });
 
-  app.useStaticAssets(join(process.cwd(), 'uploads'), {
+  const uploadsDir = join(process.cwd(), 'uploads');
+  app.use('/uploads/', uploadThumbnails(uploadsDir));
+  app.useStaticAssets(uploadsDir, {
     prefix: '/uploads/',
     maxAge: '30d',
     immutable: true,
